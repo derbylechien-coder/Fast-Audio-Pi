@@ -6,10 +6,97 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Installer les outils
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static binfmt-support xz-utils
 
-      - name: Test
-        run: echo "Fast Audio Pi OK"
+      - name: Telecharger Raspberry Pi OS Lite
+        run: |
+          wget -O system.img.xz https://downloads.raspberrypi.com/raspios_lite_armhf_latest
+          xz -d system.img.xz
+
+      - name: Configurer Fast Audio Pi
+        run: |
+          set -e
+          LOOP=$(sudo losetup --find --show --partscan system.img)
+          sudo udevadm settle
+          mkdir -p rootfs
+          sudo mount "${LOOP}p2" rootfs
+          sudo mount "${LOOP}p1" rootfs/boot/firmware
+
+          sudo cp /usr/bin/qemu-arm-static rootfs/usr/bin/
+          sudo mount --bind /dev rootfs/dev
+          sudo mount -t proc proc rootfs/proc
+          sudo mount -t sysfs sys rootfs/sys
+
+          sudo chroot rootfs apt-get update
+          sudo chroot rootfs apt-get install -y mpg123 alsa-utils
+
+          sudo mkdir -p rootfs/mnt/music
+
+          sudo tee rootfs/usr/local/bin/fast-audio.sh > /dev/null <<'EOF'
+          #!/bin/bash
+
+          while true; do
+            for DEV in /dev/sd[a-z][0-9]*; do
+              [ -b "$DEV" ] || continue
+              if mount -o ro "$DEV" /mnt/music; then
+                find /mnt/music -type f -iname '*.mp3' | sort > /tmp/music.m3u
+                if [ -s /tmp/music.m3u ]; then
+                  amixer -c Headphones sset PCM 90% || true
+                  mpg123 -a plughw:CARD=Headphones,DEV=0 --loop -1 -@ /tmp/music.m3u
+                fi
+                umount /mnt/music
+              fi
+            done
+            sleep 1
+          done
+          EOF
+
+          sudo chmod +x rootfs/usr/local/bin/fast-audio.sh
+
+          sudo tee rootfs/etc/systemd/system/fast-audio.service > /dev/null <<'EOF'
+          [Unit]
+          Description=Fast Audio Pi
+          After=local-fs.target sound.target
+
+          [Service]
+          Type=simple
+          ExecStart=/usr/local/bin/fast-audio.sh
+          Restart=always
+          RestartSec=1
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+
+          sudo systemctl --root="$PWD/rootfs" enable fast-audio.service
+          sudo systemctl --root="$PWD/rootfs" disable NetworkManager-wait-online.service || true
+
+          echo 'dtparam=audio=on' | sudo tee -a rootfs/boot/firmware/config.txt
+
+          sudo chroot rootfs apt-get clean
+          sudo rm -f rootfs/usr/bin/qemu-arm-static
+
+          sync
+          sudo umount rootfs/sys
+          sudo umount rootfs/proc
+          sudo umount rootfs/dev
+          sudo umount rootfs/boot/firmware
+          sudo umount rootfs
+          sudo losetup -d "$LOOP"
+
+      - name: Compresser image
+        run: |
+          mv system.img Fast-Audio-Pi.img
+          xz -T 2 -3 Fast-Audio-Pi.img
+
+      - name: Publier image Raspberry Pi
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fast-Audio-Pi
+          path: Fast-Audio-Pi.img.xz
